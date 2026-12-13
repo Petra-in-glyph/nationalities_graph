@@ -1,0 +1,661 @@
+---
+title: "R code for nationalities graphs"
+author: "Your_name_here"
+output:
+  flexdashboard::flex_dashboard:
+   orientation: rows
+   theme: 
+      bg: "#422040"
+      fg: "#C7D6D5"
+      primary: "#3E442B"
+      warning: "#EB5E28"
+      danger: "#FF220C"
+   vertical_layout: scroll
+params: 
+   year: 2025 # fill out the year
+   savemaps: FALSE
+   olddata: FALSE
+date: "Date generated: `r format(Sys.time(), '%d %B, %Y')`" # Date generated in the format DD Month, YYYY
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+   eval = TRUE, echo = FALSE, message = FALSE, warning = FALSE, highlight = TRUE, fig.show = TRUE
+   )
+
+# Check if the necessary packages are there and, if not, install them
+
+packages <- c(
+  "flexdashboard",
+  "tidyverse",
+  "rnaturalearth",
+  "rnaturalearthdata",
+  "sf",
+  "viridis"
+)
+
+# Install packages if not already installed
+new.packages <- packages[!(packages %in% installed.packages()[,"Package"])]
+
+if(length(new.packages)) install.packages(new.packages)
+
+# Load packages
+invisible(lapply(packages, library, character.only = TRUE))
+
+# library(flexdashboard)
+# library(tidyverse)
+# library(lubridate)
+# library(rnaturalearth)
+# library(rnaturalearthdata)
+# library(sf)
+# library(viridis)
+```
+
+
+```{r data_prep, include = FALSE, results = FALSE, warning = FALSE, message = FALSE, echo = FALSE}
+
+# Read in the data and create all the columns needed for analyses 
+
+ltcat <- read_delim("ltcat.tsv", col_names = TRUE)
+
+# Tidying the data
+
+ltcat <- ltcat %>% rename_with(tolower) %>% rename_with(make.names) %>%  # workable colnames
+   select(title, primary.author, date, media, page.count, date.acquired = acquired, date.started, date.read, tags, collections, languages, original.languages, entry.date, from.where, review)
+
+ltcat <- ltcat %>% 
+   mutate(author = str_replace(primary.author, "^([^,]+),\\s*(.*)$", "\\2 \\1")) %>% # FirstName LastName
+   mutate(page.count = parse_number(page.count)) %>%  # get rid of "vii; 256" and count only the arabic numerals
+   mutate(languages = str_split(languages, ",\\s*")) %>% # Count "English, French" as two languages
+   
+   # Prepare the dates by removing the square brackets from around the lt export
+   mutate(date.acquired = sub("\\[", "", date.acquired), date.started = sub("\\[", "", date.started), date.read = sub("\\[", "", date.read), entry.date = sub("\\[", "", entry.date)) %>% # remove [
+   mutate(date.acquired = sub("\\]", "", date.acquired), date.started = sub("\\]", "", date.started), date.read = sub("\\]", "", date.read), entry.date = sub("\\]", "", entry.date)) # remove ]
+
+ltcat <- ltcat %>% 
+   
+  # fix dates
+   mutate(entry.date = as.Date(entry.date)) %>% # make entry.date into a date
+   
+   # Extract the first four characters from date.read and put them in a column "last.year.read". Covers values "2025", "2025-07" and "2025-07-14"
+   mutate(last.year.read = as.numeric(str_extract(date.read, "^\\d{4}")))
+
+
+
+# Read in a master list with standardized names, country and gender and call it lt_author_master
+
+lt_author_master <- read_delim("lt_primary_author.tsv", col_names = TRUE) 
+
+# Join ltcat with master list containing country and gender information
+
+ltcat <- right_join(x = lt_author_master, y = ltcat, by = "author", multiple = "all", relationship = "one-to-many")
+
+# Create the data frame for the current year: when last.year.read equals the value "year" in the "params" section in the YAML at the start
+
+lt_year <- ltcat %>%
+   filter(last.year.read == params$year)
+
+# Remove the unnecessary data frames from the environment
+
+rm(list = c("lt_author_master"))
+```
+
+
+# Reading through space {data-icon="fa-earth-europe"}
+
+## Author nationalities {.tabset}
+
+### Author nationalities
+
+```{r geo_ggplot, fig.width = 15}
+lt_year %>% select(countries = country) %>% filter(!is.na(countries)) %>% 
+   group_by(countries) %>% 
+   summarize(count = n()) %>% 
+
+ggplot(aes(x = countries, y = count, fill = count)) +
+   geom_col(colour = "grey30", linewidth = 0.1) + 
+   geom_text(aes(label = count), vjust = -0.5) +
+   labs(title = paste0("Geographic spread of my ", params$year, " authors' nationalities")) + 
+   theme_minimal() +
+   theme(
+      axis.text = element_text(angle=65, hjust = 1), 
+      legend.title = element_blank(), 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA)) +
+   scale_fill_viridis(
+      option = "D", 
+      guide = "none", 
+      alpha = 0.9, 
+      end = 0.9) +
+   xlab("") +
+   ylab("") +
+   scale_y_continuous(expand = expansion(mult = c(0,0.1)))
+```
+
+## World map {.tabset}
+
+### World map
+
+```{r geo_world, fig.width = 9}
+
+# Load world map data and join the previous join
+world_map <- ne_countries(scale = "small", returnclass = "sf") %>%
+   select(continent, country = admin)
+
+# Fetch counts for current year and for all previous years
+
+author_map <- ltcat %>% select(country, last.year.read) %>% filter(!is.na(last.year.read)) %>% unnest(country) %>% 
+   mutate(is_current = last.year.read == params$year, 
+          is_previous = last.year.read < params$year) %>% 
+   group_by(country) %>% 
+   summarise(year_count = sum(is_current), 
+             previous = sum(is_previous), 
+             .groups = "drop") %>% 
+   mutate(year_count = if_else(year_count == 0, NA_integer_, year_count), 
+          previous = if_else(previous == 0, NA_integer_, previous))
+
+world_map_plot <- left_join(world_map, author_map, by = "country") %>% 
+  mutate(fill_value = case_when(
+    !is.na(year_count) ~ year_count, 
+    !is.na(previous) ~previous / 1000, 
+    TRUE ~ NA_real_), 
+    fill_type = case_when(
+      !is.na(year_count) ~ "current", 
+      !is.na(previous) ~ "previous", 
+      TRUE ~ NA_character_))
+
+ggplot(world_map_plot) +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Global distribution of authors in my ", params$year, " reading"), x = "", y = "") +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9,
+    end = 0.87,
+    na.value = "transparent",
+    name = "Current year", 
+    guide = guide_colourbar(order = 1) # this places the viridis legend first. Accompanied by "order = 2" below
+  ) +
+# This adds the legend for the "read in previous years" colour
+  geom_point(aes(x = Inf, y = Inf, colour = ""), size = 3) +
+  scale_colour_manual(name = "Read in previous years", values = "#635068") +
+  guides(colour = guide_legend(order = 2, override.aes = list(shape = 15, size = 7, fill = "#635068"))) +
+   
+  theme_minimal() +
+  theme(
+    legend.position = "bottom", 
+    panel.background = element_rect(fill = '#C7D6D5'), 
+    panel.grid = element_blank(), 
+    plot.background = element_rect(fill = '#C7D6D5'))
+
+```
+
+
+### World map, overall
+
+```{r geo_world_all, fig.width = 9}
+# Create a director_map, a list of countries relevant for this map, and join it with the pre-created world_map. 
+
+author_map <- ltcat %>% select(country, last.year.read) %>% unnest(country, keep_empty = TRUE) %>% filter(!is.na(last.year.read)) %>% count(country, name = "year_count")
+world_map_overall <- left_join(world_map, author_map, by = "country")
+
+ggplot(world_map_overall) +
+   geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8, end = 0.87) +
+   labs(title = paste0("Global distribution of authors I've read")) +
+   scale_fill_viridis(
+      option = "D", 
+      na.value = "grey50", 
+      name = "All-time", 
+      aesthetics = "fill", 
+      direction = 1, 
+      guide = "colourbar", 
+      alpha = 0.9, 
+      end = 0.9) +
+   theme_minimal() +
+   theme(
+    legend.position = "bottom", 
+    panel.background = element_rect(fill = '#C7D6D5'), 
+    panel.grid = element_blank(), 
+    plot.background = element_rect(fill = '#C7D6D5'))
+
+```
+
+
+## Europe map
+
+### Europe map `r params$year`
+
+```{r geo_europe, fig.width = 6}
+world_map_plot %>% filter(continent == "Europe") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of European authors read in ", params$year), x = "", y = "") +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.87,
+    na.value = "transparent",
+    name = "Current year", 
+    guide = guide_colourbar(order = 1)) + # this places the viridis legend first. Accompanied by "order = 2" below
+   # Now add the legend for the "read in previous years" colour
+  geom_point(aes(x = Inf, y = Inf, colour = "Previous years"), size = 3) +
+  scale_colour_manual(name = "Previous years", values = "#635068") +
+  guides(colour = guide_legend(order = 2, override.aes = list(shape = 15, size = 7, fill = "#635068"))) +
+   
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(-25, 45), ylim = c(34, 72), expand = TRUE)
+
+```
+
+
+### Europe map, all-time
+
+```{r geo_europe_all}
+world_map_overall %>% filter(continent == "Europe") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of European authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(-25, 45), ylim = c(34, 72), expand = TRUE)
+```
+
+
+## Africa map
+
+### Africa map `r params$year`
+
+```{r geo_africa, fig.width = 6}
+world_map_plot %>% filter(continent == "Africa") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of African authors read in ", params$year)) +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.9,
+    na.value = "transparent",
+    name = paste0("Authors (", params$year, ")")
+  ) +
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(-20, 50), ylim = c(40, -35), expand = TRUE)
+
+```
+
+### Africa map, all-time
+
+```{r geo_africa_all}
+world_map_overall %>% filter(continent == "Africa") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of African authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(-20, 50), ylim = c(40, -35), expand = TRUE)
+```
+
+
+## Asia map
+
+### Asia map `r params$year`
+
+```{r geo_asia, fig.width = 6}
+world_map_plot %>% filter(continent == "Asia") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of Asian authors read in ", params$year)) +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.9,
+    na.value = "transparent",
+    name = paste0("Authors (", params$year, ")")
+  ) +
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(20, 150), ylim = c(55, -15), expand = TRUE)
+
+```
+
+### Asia map, all-time
+
+```{r geo_asia_all}
+world_map_overall %>% filter(continent == "Asia") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of Asian authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(20, 150), ylim = c(55, -15), expand = TRUE)
+```
+
+
+## North American map
+
+### North American map `r params$year`
+
+```{r geo_namerica, fig.width = 6}
+world_map_plot %>% filter(continent == "North America") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of North American authors read in ", params$year)) +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.9,
+    na.value = "transparent",
+    name = paste0("Authors (", params$year, ")")
+  ) +
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(-170, -20), ylim = c(90, 0), expand = TRUE)
+
+```
+
+### North America map, all-time
+
+```{r geo_namerica_all}
+world_map_overall %>% filter(continent == "North America") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of North American authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(-170, -20), ylim = c(90, 0), expand = TRUE)
+```
+
+
+## South American map
+
+### South American map `r params$year`
+
+```{r geo_samerica, fig.width = 6}
+world_map_plot %>% filter(continent == "South America") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of South American authors read in ", params$year)) +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.9,
+    na.value = "transparent",
+    name = paste0("Authors (", params$year, ")")
+  ) +
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(-100, -20), ylim = c(15, -60), expand = TRUE)
+
+```
+
+### North America map, all-time
+
+```{r geo_samerica_all}
+world_map_overall %>% filter(continent == "South America") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of South American authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(-100, -20), ylim = c(15, -60), expand = TRUE)
+```
+
+## Oceania map
+
+### Oceania map `r params$year`
+
+```{r geo_oceania, fig.width = 6}
+world_map_plot %>% filter(continent == "Oceania") %>% 
+   
+ggplot() +
+  geom_sf(
+    fill = "grey50",   # muted neutral
+    colour = NA
+  ) +
+  geom_sf(
+    aes(
+      fill  = fill_value,
+      alpha = fill_type
+    ),
+    colour = NA
+  ) +
+  labs(title = paste0("Distribution of Oceanian authors read in ", params$year)) +
+  scale_alpha_manual(
+    values = c(previous = 0.3, current = 1),
+    na.value = 0,
+    guide = "none"
+  ) +
+  scale_fill_viridis(
+    option = "D",
+    alpha = 0.9, 
+    end = 0.9,
+    na.value = "transparent",
+    name = paste0("Authors (", params$year, ")")
+  ) +
+   theme_minimal() +
+   theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+   coord_sf(xlim = c(100, 180), ylim = c(10, -55), expand = TRUE)
+
+```
+
+### Oceania map, all-time
+
+```{r geo_oceania_all}
+world_map_overall %>% filter(continent == "Oceania") %>% 
+  ggplot() +
+    geom_sf(aes(fill = year_count), colour = NA, alpha = 0.8) +
+    labs(title = paste0("Distribution of Oceanian authors I've read")) +
+    scale_fill_viridis(
+       option = "D", 
+       na.value = "grey50", 
+       name = "All-time", 
+       aesthetics = "fill", 
+       direction = 1, 
+       guide = "colourbar", 
+       alpha = 0.9, 
+       end = 0.9) +
+    theme_minimal() +
+    theme(
+      legend.position = "right", 
+      panel.background = element_rect(fill = '#C7D6D5'), 
+      plot.background = element_rect(fill = '#C7D6D5'), 
+      panel.border = element_rect(colour = "#C7D6D5", fill=NA), 
+      panel.grid = element_blank()) +
+    coord_sf(xlim = c(100, 180), ylim = c(10, -55), expand = TRUE)
+```
